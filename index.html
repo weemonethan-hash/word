@@ -182,10 +182,8 @@
 
       <div class="panel">
         <label>Autosave & Storage</label>
-        <small>Autosave will store open tabs locally so you can recover them after reload/crash.</small>
+        <small>Autosave is debounced: it will automatically save the current tab to localStorage 2 seconds after you stop typing.</small>
         <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
-          <label style="font-weight:600">Interval (s)</label>
-          <input id="autosaveInterval" type="number" min="5" value="30" style="width:80px" />
           <button class="btn" id="toggleAutosave">Enable</button>
         </div>
         <div style="margin-top:8px">
@@ -205,12 +203,11 @@
   </main>
 
   <script>
-    // Mini Word (text-only) with multi-document tabs and autosave to localStorage
+    // Mini Word (text-only) with multi-document tabs and debounced autosave-on-edit (2s)
     // Storage keys:
     //   miniword:tabs => JSON array of tab metadata (id, title)
-    //   miniword:tab:{id} => JSON {title, filename, contentHtml, lastSaved, dirty}
+    //   miniword:tab:{id} => JSON {title, filename, contentHtml, lastSaved, dirty, autosavedAt}
     //   miniword:autosave:enabled => "1" or "0"
-    //   miniword:autosave:interval => seconds
 
     const editor = document.getElementById('editor');
     const filenameInput = document.getElementById('filename');
@@ -219,20 +216,18 @@
     const tabsBar = document.getElementById('tabsBar');
 
     const autosaveToggle = document.getElementById('toggleAutosave');
-    const autosaveIntervalInput = document.getElementById('autosaveInterval');
     const restoreBtn = document.getElementById('restoreBtn');
     const clearAutosaveBtn = document.getElementById('clearAutosaveBtn');
 
     const KEY_TABS = 'miniword:tabs';
     const KEY_AUTOSAVE_ENABLED = 'miniword:autosave:enabled';
-    const KEY_AUTOSAVE_INTERVAL = 'miniword:autosave:interval';
     const KEY_TAB_PREFIX = 'miniword:tab:';
 
     let tabs = []; // {id, title}
     let activeId = null;
-    let autosaveTimer = null;
     let autosaveEnabled = localStorage.getItem(KEY_AUTOSAVE_ENABLED) === '1';
-    const DEFAULT_INTERVAL = 30;
+    const AUTOSAVE_DEBOUNCE_MS = 2000;
+    let autosaveDebounceTimer = null;
 
     // Utilities
     function uid() { return 't' + Math.random().toString(36).slice(2,9); }
@@ -256,16 +251,6 @@
     }
     function removeTabData(id){
       localStorage.removeItem(KEY_TAB_PREFIX + id);
-    }
-    function getAutosaveInterval(){
-      const v = parseInt(localStorage.getItem(KEY_AUTOSAVE_INTERVAL) || autosaveIntervalInput.value || DEFAULT_INTERVAL, 10);
-      return isNaN(v) ? DEFAULT_INTERVAL : Math.max(5, v);
-    }
-    function setAutosaveEnabled(on){
-      autosaveEnabled = !!on;
-      localStorage.setItem(KEY_AUTOSAVE_ENABLED, on ? '1' : '0');
-      autosaveToggle.textContent = on ? 'Disable' : 'Enable';
-      if (on) startAutosave(); else stopAutosave();
     }
 
     // Tab lifecycle
@@ -292,7 +277,8 @@
 
     function switchToTab(id){
       if (!id) return;
-      saveActiveTabContentToStorage(); // save current active state to its storage
+      // persist current active tab content to storage
+      saveActiveTabContentToStorage();
       activeId = id;
       renderTabs();
       const data = loadTabData(id);
@@ -315,14 +301,12 @@
         const ok = confirm(`Tab "${data.title}" has unsaved changes. Close anyway?`);
         if (!ok) return;
       }
-      // remove from tabs list and storage
       tabs = tabs.filter(t => t.id !== id);
       saveTabsList();
       removeTabData(id);
       if (activeId === id) {
         if (tabs.length) switchToTab(tabs[0].id);
         else {
-          // create a new empty tab
           const newId = createTab();
           switchToTab(newId);
         }
@@ -338,7 +322,24 @@
         el.className = 'tab' + (t.id === activeId ? ' active' : '');
         el.title = t.title;
         el.dataset.id = t.id;
-        el.textContent = t.title;
+
+        const titleSpan = document.createElement('span');
+        titleSpan.textContent = t.title;
+        el.appendChild(titleSpan);
+
+        // unsaved dot
+        const data = loadTabData(t.id);
+        if (data && data.dirty) {
+          const dot = document.createElement('span');
+          dot.style.display = 'inline-block';
+          dot.style.width = '8px';
+          dot.style.height = '8px';
+          dot.style.background = '#f59e0b';
+          dot.style.borderRadius = '50%';
+          dot.style.marginLeft = '8px';
+          el.appendChild(dot);
+        }
+
         // close button
         const close = document.createElement('span');
         close.className = 'close';
@@ -361,7 +362,7 @@
       tabsBar.appendChild(plus);
     }
 
-    // Save active tab content to localStorage (not file download)
+    // Persist active tab content to storage (not file download)
     function saveActiveTabContentToStorage(){
       if (!activeId) return;
       const data = loadTabData(activeId) || { id: activeId };
@@ -369,6 +370,7 @@
       data.filename = filenameInput.value || data.filename || '';
       data.dirty = true;
       saveTabData(activeId, data);
+      renderTabs(); // update unsaved dot
     }
 
     // Mark active tab as saved (after user downloads)
@@ -381,37 +383,38 @@
       data.lastSaved = nowIso();
       saveTabData(activeId, data);
       fileInfo.textContent = 'Saved: ' + data.lastSaved;
+      renderTabs();
     }
 
-    // Autosave: persist all tabs' current state to localStorage periodically
-    function autosaveAll(){
-      tabs.forEach(t => {
-        if (t.id === activeId) {
-          // ensure current editor content is saved to storage
-          saveActiveTabContentToStorage();
-        }
-        // update the lastAutosave timestamp
-        const data = loadTabData(t.id);
-        if (!data) return;
-        data.autosavedAt = nowIso();
-        saveTabData(t.id, data);
-      });
-      // ensure tabs list is saved
+    // Autosave: debounced on-edit autosave
+    function scheduleAutosaveDebounced(){
+      if (!autosaveEnabled) return;
+      clearTimeout(autosaveDebounceTimer);
+      autosaveDebounceTimer = setTimeout(() => {
+        runAutosaveNow();
+      }, AUTOSAVE_DEBOUNCE_MS);
+    }
+
+    function runAutosaveNow(){
+      // Save the active tab content to storage and update autosavedAt
+      if (!activeId) return;
+      const data = loadTabData(activeId) || { id: activeId };
+      data.contentHtml = editor.innerHTML;
+      data.filename = filenameInput.value || data.filename || '';
+      data.dirty = true; // still dirty since not downloaded to file
+      data.autosavedAt = nowIso();
+      saveTabData(activeId, data);
+      // Also update tabs list timestamp
       saveTabsList();
-      // also store autosave metadata
-      localStorage.setItem(KEY_AUTOSAVE_INTERVAL, String(getAutosaveInterval()));
-      localStorage.setItem(KEY_AUTOSAVE_ENABLED, autosaveEnabled ? '1' : '0');
+      fileInfo.textContent = 'Autosaved: ' + data.autosavedAt;
+      renderTabs();
     }
 
-    function startAutosave(){
-      stopAutosave();
-      const interval = getAutosaveInterval() * 1000;
-      autosaveTimer = setInterval(autosaveAll, interval);
-      autosaveToggle.textContent = 'Disable';
-    }
-    function stopAutosave(){
-      if (autosaveTimer) { clearInterval(autosaveTimer); autosaveTimer = null; }
-      autosaveToggle.textContent = 'Enable';
+    function setAutosaveEnabled(on){
+      autosaveEnabled = !!on;
+      localStorage.setItem(KEY_AUTOSAVE_ENABLED, autosaveEnabled ? '1' : '0');
+      autosaveToggle.textContent = autosaveEnabled ? 'Disable' : 'Enable';
+      if (!autosaveEnabled) clearTimeout(autosaveDebounceTimer);
     }
 
     // Restore autosaved tabs (load tabs list + tab data if present)
@@ -421,18 +424,13 @@
         alert('No autosaved tabs found.');
         return;
       }
-      // confirm overwrite current session
       if (!confirm('Restore autosaved session? This will replace current tabs.')) return;
-      // clear current tabs' storage references (but don't clear autosave store)
+      // remove current tabs from storage (we won't clear autosave data)
       tabs.forEach(t => removeTabData(t.id));
       tabs = [];
-      // load each saved tab (only if tab data exists)
       savedTabs.forEach(st => {
-        const data = loadTabData(st.id);
-        if (data) {
-          tabs.push({id: st.id, title: data.title || st.title || 'Restored'});
-          // ensure storage remains as-is (we want to keep the autosaved content)
-        }
+        const d = loadTabData(st.id);
+        if (d) tabs.push({id: st.id, title: d.title || st.title || 'Restored'});
       });
       if (!tabs.length) {
         alert('No valid autosaved tab data found.');
@@ -441,13 +439,8 @@
       saveTabsList();
       renderTabs();
       switchToTab(tabs[0].id);
-      // load first tab content into editor
       const d = loadTabData(tabs[0].id);
-      if (d) {
-        editor.innerHTML = d.contentHtml || '';
-        filenameInput.value = d.filename || '';
-        fileInfo.textContent = 'Restored (autosave)';
-      }
+      if (d) { editor.innerHTML = d.contentHtml || ''; filenameInput.value = d.filename || ''; fileInfo.textContent = 'Restored (autosave)'; }
       alert('Restored ' + tabs.length + ' tab(s) from autosave.');
     }
 
@@ -457,10 +450,8 @@
       savedTabs.forEach(t => removeTabData(t.id));
       localStorage.removeItem(KEY_TABS);
       localStorage.removeItem(KEY_AUTOSAVE_ENABLED);
-      localStorage.removeItem(KEY_AUTOSAVE_INTERVAL);
       tabs = [];
       activeId = null;
-      // create new tab
       const newId = createTab();
       switchToTab(newId);
       renderTabs();
@@ -471,10 +462,8 @@
     function saveTxtToFile(){
       if (!activeId) return;
       const data = loadTabData(activeId) || {};
-      // If filename input empty provide default
       const name = filenameInput.value.trim() || (data.filename || 'document.txt');
       const finalName = name.includes('.') ? name : (name + '.txt');
-      // Plain text: strip formatting
       const plain = editor.innerText.replace(/\u00A0/g,' ');
       const blob = new Blob([plain], { type: 'text/plain;charset=utf-8' });
       const url = URL.createObjectURL(blob);
@@ -482,9 +471,8 @@
       a.href = url; a.download = finalName; document.body.appendChild(a);
       a.click(); a.remove();
       setTimeout(()=> URL.revokeObjectURL(url), 3000);
-      // mark saved
       markActiveTabSaved();
-      // update tab title from filename, if not empty
+      // update tab title from filename
       const idx = tabs.findIndex(t => t.id === activeId);
       if (idx !== -1) {
         tabs[idx].title = finalName;
@@ -512,12 +500,10 @@
         data.lastSaved = nowIso();
         data.title = file.name;
         saveTabData(id, data);
-        // switch to it (createTab already switched, but ensure filename + content)
         switchToTab(id);
         editor.innerHTML = html;
         filenameInput.value = file.name;
         fileInfo.textContent = 'Opened: ' + file.name;
-        // update tab title
         const idx = tabs.findIndex(t => t.id === id);
         if (idx !== -1) { tabs[idx].title = file.name; saveTabsList(); renderTabs(); }
       };
@@ -531,7 +517,6 @@
       const hay = editor.innerText;
       const idx = hay.toLowerCase().indexOf(needle.toLowerCase());
       if (idx === -1) return alert('Not found');
-      // select
       const {node:startNode, offset:startOffset} = getNodeForCharacterOffset(editor, idx);
       const {node:endNode, offset:endOffset} = getNodeForCharacterOffset(editor, idx + needle.length);
       const range = document.createRange();
@@ -557,11 +542,13 @@
       if (!needle) { alert('Enter text to find'); return; }
       const plain = editor.innerText.split(needle).join(replaceWith);
       editor.innerHTML = escapeHtml(plain).replace(/\r\n|\r|\n/g, '<br>');
-      // mark dirty
       const data = loadTabData(activeId) || {};
       data.contentHtml = editor.innerHTML;
       data.dirty = true;
       saveTabData(activeId, data);
+      renderTabs();
+      // schedule autosave if enabled
+      scheduleAutosaveDebounced();
     }
 
     function getNodeForCharacterOffset(root, offset) {
@@ -579,7 +566,6 @@
       return { node: root, offset: root.childNodes.length };
     }
 
-    // helpers
     function escapeHtml(s){
       if (s == null) return '';
       return s.replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"}[ch]));
@@ -626,21 +612,14 @@
       editor.focus();
     });
 
-    // autosave controls
-    autosaveIntervalInput.value = localStorage.getItem(KEY_AUTOSAVE_INTERVAL) || autosaveIntervalInput.value;
+    // autosave toggle
     setAutosaveEnabled(autosaveEnabled);
-
-    autosaveIntervalInput.addEventListener('change', ()=>{
-      const v = Math.max(5, parseInt(autosaveIntervalInput.value || DEFAULT_INTERVAL, 10));
-      localStorage.setItem(KEY_AUTOSAVE_INTERVAL, String(v));
-      if (autosaveEnabled) startAutosave();
-    });
     autosaveToggle.addEventListener('click', ()=> { setAutosaveEnabled(!autosaveEnabled); });
 
     restoreBtn.addEventListener('click', restoreAutosaved);
     clearAutosaveBtn.addEventListener('click', clearAutosaveData);
 
-    // Update storage on input
+    // Update storage on input (and schedule debounced autosave)
     editor.addEventListener('input', () => {
       if (!activeId) return;
       const data = loadTabData(activeId) || {};
@@ -648,6 +627,9 @@
       data.dirty = true;
       saveTabData(activeId, data);
       fileInfo.textContent = 'Unsaved';
+      renderTabs();
+      // schedule autosave 2s after last edit
+      scheduleAutosaveDebounced();
     });
 
     filenameInput.addEventListener('input', () => {
@@ -693,7 +675,6 @@
         e.preventDefault();
         createTab();
       } else if (key === 'w') {
-        // close tab with Ctrl+W (optional)
         if (activeId) closeTab(activeId);
       } else if (key === 'b') {
         e.preventDefault(); document.execCommand('bold');
@@ -702,15 +683,22 @@
       }
     });
 
+    // beforeunload: persist current editor content to storage and run any pending autosave immediately
+    window.addEventListener('beforeunload', () => {
+      saveActiveTabContentToStorage();
+      if (autosaveDebounceTimer) {
+        clearTimeout(autosaveDebounceTimer);
+        runAutosaveNow();
+      }
+    });
+
     // Initialization: restore autosave list presence and create default tab if none
     function init(){
       const savedTabs = loadTabsList();
       if (savedTabs && savedTabs.length > 0) {
-        // If autosave is enabled and we have stored tabs, offer to restore (banner via confirm)
         if (localStorage.getItem(KEY_AUTOSAVE_ENABLED) === '1') {
           const want = confirm('Autosave data found. Restore previous session? Click OK to restore, Cancel to start fresh.');
           if (want) {
-            // Build tabs from saved list but only those with data
             tabs = [];
             savedTabs.forEach(st => {
               const d = loadTabData(st.id);
@@ -723,54 +711,35 @@
               const d = loadTabData(tabs[0].id);
               if (d) { editor.innerHTML = d.contentHtml || ''; filenameInput.value = d.filename || ''; fileInfo.textContent = 'Restored (autosave)'; }
             } else {
-              // fallback to one new tab
               const id = createTab();
               switchToTab(id);
             }
           } else {
-            // start fresh
             localStorage.removeItem(KEY_TABS);
-            // but keep tab data until user clears explicitly
             tabs = [];
             const id = createTab();
             switchToTab(id);
           }
         } else {
-          // autosave disabled but there are stored tabs (leftover) — ignore unless user restores
           tabs = [];
           const id = createTab();
           switchToTab(id);
         }
       } else {
-        // no saved tabs — create a single default tab
         const id = createTab();
         switchToTab(id);
       }
-      // start autosave if enabled
-      if (autosaveEnabled) startAutosave();
       renderTabs();
       editor.focus();
     }
 
-    // ensure we persist active tab content before unload
-    window.addEventListener('beforeunload', () => { saveActiveTabContentToStorage(); if (autosaveEnabled) autosaveAll(); });
-
     // init
     init();
 
-    // Small helper to set title of a tab (for external updates)
-    function setTabTitle(id, title){
-      const t = tabs.find(x => x.id === id);
-      if (!t) return;
-      t.title = title;
-      saveTabsList();
-      renderTabs();
-    }
-
-    // Expose some helpers (for debugging in console)
+    // Expose some helpers in console
     window.miniword = {
       tabs, createTab, switchToTab, closeTab, saveTabsList, loadTabsList,
-      autosaveAll, setAutosaveEnabled, saveTxtToFile, restoreAutosaved, clearAutosaveData
+      runAutosaveNow, setAutosaveEnabled, saveTxtToFile, restoreAutosaved, clearAutosaveData
     };
   </script>
 </body>
